@@ -20,10 +20,10 @@ env:
 jobs:
   # ---------------------------------------------------------------- frames
   frames:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
     steps:
@@ -37,7 +37,11 @@ jobs:
         run: |
           pip install playwright
           command -v ffmpeg >/dev/null || (sudo apt-get update -y && sudo apt-get install -y ffmpeg)
-          echo "CHROME_PATH=$(command -v google-chrome || command -v google-chrome-stable)" >> "$GITHUB_ENV"
+          C=$(command -v google-chrome || command -v google-chrome-stable || true)
+          [ -n "$C" ] || { echo "Chrome nahi mila"; exit 1; }
+          "$C" --version
+          ffmpeg -version | head -1
+          echo "CHROME_PATH=$C" >> "$GITHUB_ENV"
 
       - name: Write renderer
         run: |
@@ -98,7 +102,7 @@ jobs:
 
   # ----------------------------------------------------------------- audio
   audio:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -111,7 +115,11 @@ jobs:
         run: |
           pip install playwright
           command -v ffmpeg >/dev/null || (sudo apt-get update -y && sudo apt-get install -y ffmpeg)
-          echo "CHROME_PATH=$(command -v google-chrome || command -v google-chrome-stable)" >> "$GITHUB_ENV"
+          C=$(command -v google-chrome || command -v google-chrome-stable || true)
+          [ -n "$C" ] || { echo "Chrome nahi mila"; exit 1; }
+          "$C" --version
+          ffmpeg -version | head -1
+          echo "CHROME_PATH=$C" >> "$GITHUB_ENV"
 
       - name: Write audio renderer
         run: |
@@ -191,7 +199,7 @@ jobs:
   # ------------------------------------------------------------------ join
   join:
     needs: [frames, audio]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
