@@ -83,18 +83,18 @@ jobs:
           END=${END:-423}
           N=$(python3 -c "print(round($END*60))")
           K=$(( (N + SHARDS - 1) / SHARDS ))
-          F0=$(( {{ matrix.shard }} * K ))
+          F0=$(( ${{ matrix.shard }} * K ))
           F1=$(( F0 + K )); [ $F1 -gt $N ] && F1=$N
           echo "END=$END total_frames=$N this_shard=$F0..$F1"
           mkdir -p seg
           if [ $F0 -lt $F1 ]; then
-            python3 render_frames.py "$HTML" $F0 $F1 "seg/seg_$(printf %02d {{ matrix.shard }}).mp4"
+            python3 render_frames.py "$HTML" $F0 $F1 "seg/seg_$(printf %02d ${{ matrix.shard }}).mp4"
           fi
           ls -la seg
 
       - uses: actions/upload-artifact@v4
         with:
-          name: seg-{{ matrix.shard }}
+          name: seg-${{ matrix.shard }}
           path: seg/
           if-no-files-found: error
           compression-level: 0
