@@ -86,12 +86,13 @@ jobs:
           if [ $F0 -lt $F1 ]; then
             python3 render_frames.py "$HTML" $F0 $F1 "seg/seg_$(printf %02d {{ matrix.shard }}).mp4"
           fi
+          ls -la seg
 
       - uses: actions/upload-artifact@v4
         with:
           name: seg-{{ matrix.shard }}
           path: seg/
-          if-no-files-found: ignore
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
@@ -205,6 +206,8 @@ jobs:
 
       - name: Join video parts + add sound
         run: |
+          find . -maxdepth 2 -not -path './.git*' | head -50
+          [ -d segs ] || { echo 'segs folder nahi mila - frames jobs ne parts upload nahi kiye'; exit 1; }
           command -v ffmpeg >/dev/null || (sudo apt-get update -y && sudo apt-get install -y ffmpeg)
           ls segs | sort | sed "s|^|file 'segs/|; s|$|'|" > list.txt
           cat list.txt
