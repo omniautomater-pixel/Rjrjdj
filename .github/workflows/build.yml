@@ -1,0 +1,221 @@
+name: Render video (1080p 60fps + sound)
+
+# Repo me ek .html file + ye file (.github/workflows/build.yml) daalo.
+# Push hote hi video render hoga. Result: Actions -> run -> Artifacts -> "final-video"
+
+on:
+  push:
+    paths:
+      - "**.html"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: render-video
+  cancel-in-progress: true
+
+env:
+  SHARDS: 20        # video itne parts me parallel render hota hai (fast)
+
+jobs:
+  # ---------------------------------------------------------------- frames
+  frames:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup
+        run: |
+          pip install playwright
+          command -v ffmpeg >/dev/null || (sudo apt-get update -y && sudo apt-get install -y ffmpeg)
+          echo "CHROME_PATH=$(command -v google-chrome || command -v google-chrome-stable)" >> "$GITHUB_ENV"
+
+      - name: Write renderer
+        run: |
+          cat > render_frames.py <<'PYEOF'
+          import sys, os, subprocess, pathlib, time
+          from playwright.sync_api import sync_playwright
+          html, f0, f1, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+          FPS = 60
+          url = pathlib.Path(html).resolve().as_uri() + "?render=1"
+          ff = subprocess.Popen(["ffmpeg","-y","-loglevel","error","-f","image2pipe","-framerate",str(FPS),"-c:v","mjpeg","-i","-",
+            "-vf","scale=out_color_matrix=bt709:out_range=tv,format=yuv420p","-c:v","libx264","-preset","veryfast","-crf","16",
+            "-bf","0","-g","60","-keyint_min","60","-r",str(FPS),"-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-an",out],
+            stdin=subprocess.PIPE)
+          with sync_playwright() as p:
+              kw = dict(args=["--use-angle=swiftshader","--enable-unsafe-swiftshader","--ignore-gpu-blocklist","--hide-scrollbars",
+                              "--force-device-scale-factor=1","--disable-lcd-text","--font-render-hinting=none"])
+              if os.environ.get("CHROME_PATH"): kw["executable_path"] = os.environ["CHROME_PATH"]
+              b = p.chromium.launch(**kw)
+              pg = b.new_page(viewport={"width":1920,"height":1080}, device_scale_factor=1)
+              pg.route("**/*", lambda r: r.continue_() if r.request.url.startswith(("file:","data:","blob:")) else r.abort())
+              pg.goto(url, wait_until="load")
+              pg.wait_for_function("window.READY===true", timeout=180000)
+              t0 = time.time()
+              for f in range(f0, f1):
+                  pg.evaluate("t=>seek(t)", f/FPS)
+                  ff.stdin.write(pg.screenshot(type="jpeg", quality=95))
+                  if (f-f0) % 300 == 0: print(f"frame {f-f0}/{f1-f0}  {time.time()-t0:.0f}s", flush=True)
+              b.close()
+          ff.stdin.close(); ff.wait()
+          sys.exit(ff.returncode)
+          PYEOF
+
+      - name: Render my part of the frames
+        run: |
+          HTML=$(find . -maxdepth 3 -name '*.html' -not -path './.git/*' -not -path './.github/*' | head -1)
+          [ -n "$HTML" ] || { echo "Repo me koi .html file nahi mili"; exit 1; }
+          echo "HTML: $HTML"
+          END=$(grep -o -m1 'var END=[0-9.]*' "$HTML" | head -1 | cut -d= -f2)
+          END=${END:-423}
+          N=$(python3 -c "print(round($END*60))")
+          K=$(( (N + SHARDS - 1) / SHARDS ))
+          F0=$(( {{ matrix.shard }} * K ))
+          F1=$(( F0 + K )); [ $F1 -gt $N ] && F1=$N
+          echo "END=$END total_frames=$N this_shard=$F0..$F1"
+          mkdir -p seg
+          if [ $F0 -lt $F1 ]; then
+            python3 render_frames.py "$HTML" $F0 $F1 "seg/seg_$(printf %02d {{ matrix.shard }}).mp4"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seg-{{ matrix.shard }}
+          path: seg/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 1
+
+  # ----------------------------------------------------------------- audio
+  audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup
+        run: |
+          pip install playwright
+          command -v ffmpeg >/dev/null || (sudo apt-get update -y && sudo apt-get install -y ffmpeg)
+          echo "CHROME_PATH=$(command -v google-chrome || command -v google-chrome-stable)" >> "$GITHUB_ENV"
+
+      - name: Write audio renderer
+        run: |
+          cat > render_audio.py <<'PYEOF'
+          import sys, os, re, base64, pathlib, subprocess
+          from playwright.sync_api import sync_playwright
+          html, out_wav = sys.argv[1], sys.argv[2]
+          SR = 48000
+          txt = pathlib.Path(html).read_text(encoding="utf-8", errors="ignore")
+          m = re.search(r'data:audio/mpeg;base64,([A-Za-z0-9+/=]+)', txt)
+          if not m: sys.exit("no embedded narration audio found in html")
+          pathlib.Path("narration.mp3").write_bytes(base64.b64decode(m.group(1)))
+          # music + sfx: run the page's own audio scheduler on an OfflineAudioContext, stepping through time
+          INIT = """
+          (()=>{
+            window.__now=0; window.__t=0; window.__tick=null; window.__ctx=null;
+            const OAC=window.OfflineAudioContext;
+            window.AudioContext=window.webkitAudioContext=function(){
+              const c=new OAC(2, SR*430, SR); window.__ctx=c;
+              Object.defineProperty(c,'currentTime',{get(){return window.__now}});
+              c.resume=()=>Promise.resolve();
+              return c;
+            };
+            const si=window.setInterval;
+            window.setInterval=function(f,d,...a){ if(d===80){window.__tick=f; return 1;} return si(f,d,...a) };
+          })();
+          """.replace("SR", str(SR))
+          with sync_playwright() as p:
+              kw = dict(args=["--autoplay-policy=no-user-gesture-required"])
+              if os.environ.get("CHROME_PATH"): kw["executable_path"] = os.environ["CHROME_PATH"]
+              b = p.chromium.launch(**kw)
+              pg = b.new_page()
+              pg.add_init_script(INIT)
+              pg.route("**/*", lambda r: r.continue_() if r.request.url.startswith(("file:","data:","blob:")) else r.abort())
+              pg.goto(pathlib.Path(html).resolve().as_uri() + "?render=1", wait_until="load")
+              pg.wait_for_function("window.READY===true", timeout=180000)
+              pg.evaluate("""async()=>{
+                const au=document.getElementById('au'), END=window.END, ctx0=()=>window.__ctx;
+                Object.defineProperty(au,'currentTime',{get(){return window.__t},configurable:true});
+                Object.defineProperty(au,'paused',{get(){return false},configurable:true});
+                au.dispatchEvent(new Event('play'));
+                const ctx=ctx0(), ST=0.4, rr=OfflineAudioContext.prototype.resume;
+                for(let k=1;k*ST<=END+1;k++){
+                  ctx.suspend(k*ST).then(()=>{ window.__t=window.__now=k*ST; window.__tick(); rr.call(ctx); });
+                }
+                const buf=await ctx.startRendering();
+                const n=Math.ceil((END+0.5)*buf.sampleRate), L=buf.getChannelData(0), R=buf.getChannelData(1);
+                const pcm=new Int16Array(n*2);
+                for(let i=0;i<n;i++){ pcm[2*i]=Math.max(-1,Math.min(1,L[i]))*32767; pcm[2*i+1]=Math.max(-1,Math.min(1,R[i]))*32767; }
+                window.__pcm=new Uint8Array(pcm.buffer);
+              }""")
+              total = pg.evaluate("window.__pcm.length")
+              with open("fx.raw","wb") as f:
+                  CH = 6_000_000
+                  for o in range(0, total, CH):
+                      s = pg.evaluate("([o,c])=>{let a=window.__pcm.subarray(o,o+c),s='';for(let i=0;i<a.length;i+=32768)s+=String.fromCharCode.apply(null,a.subarray(i,i+32768));return btoa(s)}", [o, CH])
+                      f.write(base64.b64decode(s))
+              b.close()
+          subprocess.check_call(["ffmpeg","-y","-loglevel","error","-f","s16le","-ar",str(SR),"-ac","2","-i","fx.raw","-i","narration.mp3",
+            "-filter_complex","[1:a]aresample=%d,aformat=channel_layouts=stereo[v];[0:a][v]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.97[o]" % SR,
+            "-map","[o]","-ar",str(SR),out_wav])
+          print("audio ok")
+          PYEOF
+
+      - name: Render narration + music + sfx
+        run: |
+          HTML=$(find . -maxdepth 3 -name '*.html' -not -path './.git/*' -not -path './.github/*' | head -1)
+          python3 render_audio.py "$HTML" audio.wav
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: audio.wav
+          compression-level: 0
+          retention-days: 1
+
+  # ------------------------------------------------------------------ join
+  join:
+    needs: [frames, audio]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: seg-*
+          path: segs
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: audio
+
+      - name: Join video parts + add sound
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -y && sudo apt-get install -y ffmpeg)
+          ls segs | sort | sed "s|^|file 'segs/|; s|$|'|" > list.txt
+          cat list.txt
+          ffmpeg -y -loglevel error -f concat -safe 0 -i list.txt -i audio.wav \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -shortest -movflags +faststart final.mp4
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames,duration -of compact final.mp4
+          ls -lh final.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: final.mp4
+          compression-level: 0
+          retention-days: 14
